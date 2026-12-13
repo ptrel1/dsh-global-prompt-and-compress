@@ -4,7 +4,7 @@ import { watch } from 'node:fs';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { effectiveAgentsText, registeredWorkspacePath, validatePromptConfig, validateProjectText } from './lib/core.js';
-import { composePrompt, promptsDir, writeGlobalPrompt, writeUserPrompt, listUsers, GLOBAL_PROMPT_FILE } from './lib/user-prompts.js';
+import { composePrompt, promptsDir, writeUserPrompt, listUsers } from './lib/user-prompts.js';
 import { getOwner } from './lib/session-owners.js';
 import { installUserPromptSection } from './lib/prompt-section.js';
 
@@ -20,7 +20,7 @@ export const Config = z.object({
   notifyResult: z.boolean().default(true).volatile(), migrated: z.boolean().default(false),
   // 附带小工具:会话压缩按钮(默认开,发送键一侧);side 仅支持 left/right 两个插槽
   compactButton: z.boolean().default(true).volatile(), compactButtonSide: z.string().default('right').volatile(),
-  /** 用户级提示词：_global.md（共享基线）+ <username>.md（个人）两层组装。默认开。 */
+  /** 个人提示词：按账号注入 <username>.md（全局层由 AGENTS.md 承担）。默认开。 */
   userPrompts: z.boolean().default(true).volatile(),
 });
 /** 解引用：volatile 字段是 cosmokit 引用对象（{ get() }），普通字段原样返回。 */
@@ -309,21 +309,21 @@ export function apply(ctx, pluginConfig) {
               } catch { postapiUsernames = []; }
             }
           } catch { postapiOnline = false; postapiUsernames = []; }
-          const globalText = await readFile(join(userPromptDir, GLOBAL_PROMPT_FILE), 'utf8').catch(() => '');
           const users = await listUsers(userPromptDir, postapiUsernames);
           const rows = [];
           for (const u of users) {
             const t = await readFile(join(userPromptDir, u + '.md'), 'utf8').catch(() => '');
             rows.push({ username: u, text: t });
           }
-          return json(res, 200, { dir: userPromptDir, globalText, users: rows, postapiOnline });
+          return json(res, 200, { dir: userPromptDir, users: rows, postapiOnline });
         }
         const input = await body(req);
         if (req.method === 'PUT') {
           const target = String(input.username ?? '');
           if (target === '') {
-            await writeGlobalPrompt(userPromptDir, String(input.text ?? ''));
-          } else {
+            return json(res, 400, { error: 'username required (全局层请用 AGENTS.md)' });
+          }
+          {
             const r = await writeUserPrompt(userPromptDir, target, String(input.text ?? ''));
             if (!r.ok) return json(res, 400, { error: r.error });
           }
