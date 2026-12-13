@@ -205,7 +205,7 @@ export function apply(ctx, pluginConfig) {
     const dshHome = resolveDshHome();
     const userPromptDir = promptsDir(dshHome);
     const promptCache = new Map();   // sessionId -> { at, text }
-    const PROMPT_CACHE_MS = 1500;
+    const PROMPT_CACHE_MS = 0;   // 0 = 每次组装都重算，兑现「改完立即生效」；磁盘读已由预热循环承担
     let latestPromptText = '';
 
 
@@ -216,15 +216,19 @@ export function apply(ctx, pluginConfig) {
         isEnabled: () => scope.get().userPrompts !== false,
         // 同步查缓存：传 sessionId 按会话取，不传则退回最近值。
         // 真正的异步磁盘读取在 warmUserPrompts() 里预热。
+        // 20261213 修复：缓存未命中时降级到 latestPromptText。
+        //   原实现 return '' —— 新会话在 warmUserPrompts 跑完前拿不到任何
+        //   用户提示词（首轮就丢），是真实功能缺失而非理论问题。
+        //   降级到 latest 有极小概率串号（极短时间内多会话），但比丢提示词好；
+        //   预热间隔 2s 也保证了窗口很短。
         loadPromptText: (sessionId) => {
           if (typeof sessionId === 'string') {
             const hit = promptCache.get(sessionId);
             if (hit) return hit.text;
-            return '';
+            return latestPromptText;
           }
           return latestPromptText;
         },
-        resolveUsername: () => null,   // 用户名在 renderUserPromptText 内部按会话解析
       });
     } catch (e) {
       ctx.logger?.warn?.('desktop-global-prompt: user prompt install failed: %o', e);
@@ -282,7 +286,9 @@ export function apply(ctx, pluginConfig) {
           // 探测 postapi 是否在线：它注册了 /admin/server-auth/users
           let postapiOnline = false;
           try {
-            const probe = await fetch('http://127.0.0.1:' + (process.env.PORT || 3080) + '/admin/server-auth/users', { method: 'HEAD' });
+            // 20261213：端口不写死。优先 DSH 注入的端口，其次环境变量，最后 3080。
+            const port = sctx.server?.port ?? process.env.DSH_PORT ?? process.env.PORT ?? 3080;
+            const probe = await fetch('http://127.0.0.1:' + port + '/admin/server-auth/users', { method: 'HEAD' });
             postapiOnline = probe.status !== 404;
           } catch { postapiOnline = false }
           const globalText = await readFile(join(userPromptDir, GLOBAL_PROMPT_FILE), 'utf8').catch(() => '');
