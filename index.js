@@ -287,28 +287,28 @@ export function apply(ctx, pluginConfig) {
           let postapiOnline = false;
           let postapiUsernames = [];
           try {
-            // 20261213：端口不写死。优先 DSH 注入的端口，其次环境变量，最后 3080。
-            // 20261213：不能依赖 sctx.server?.port —— 实测它取到的是 debug/内部端口（9230），
-            //   不是 Web 监听端口（3080），导致探活永远失败、UI 误报「未检测到 postapi」。
-            //   改为环境变量优先，默认 3080（与本机 dsh web 默认一致）。
-            const port = process.env.DSH_PORT ?? process.env.PORT ?? 3080;
-            // 20261213 修复：必须用 GET。
-            //   postapi 的 /admin/server-auth/users 只注册了 GET，HEAD 会落到兜底 404，
-            //   而下面判据是「status !== 404」⇒ 已装也被判成未装（UI 误报）。
-            //   实测：HEAD=404 / GET=200（dsh-postapi-bridge/lib/index.js:6036 只处理 GET）。
-            const probe = await fetch('http://127.0.0.1:' + port + '/admin/server-auth/users');
-            postapiOnline = probe.ok;
-            // 顺带取账号列表，让 UI 能列出「有账号但还没配置提示词」的用户
-            if (probe.ok) {
+            // 20261213：直接读 Cordis 服务，不走 HTTP 自调用。
+            //   postapi 通过 ctx.provide('postapiBridge', { store, sessionsStore, version })
+            //   暴露服务（postapi/lib/index.js:59,2092）。
+            //
+            //   此前用 fetch(127.0.0.1:3080/...) 探活，有两个坑：
+            //     ① sctx.server?.port 取到的是 debug 端口（9230）不是 Web 端口
+            //     ② postapi 只处理 GET，HEAD 落到兜底 404 → 已装被判成未装
+            //   读服务既无端口问题、也不产生额外 HTTP 请求。
+            const bridge = sctx.get?.('postapiBridge');
+            postapiOnline = !!(bridge && bridge.store);
+            if (postapiOnline) {
               try {
-                const list = await probe.json();
-                const arr = Array.isArray(list) ? list : (Array.isArray(list?.users) ? list.users : []);
+                // UsersStore 没有 list()，账号就在 .users 数组里
+                // （postapi/lib/users-store.js:48 this.users = []）
+                const arr = Array.isArray(bridge.store.users) ? bridge.store.users : [];
                 postapiUsernames = arr
-                  .map((u) => (typeof u === "string" ? u : u?.username))
-                  .filter((n) => typeof n === "string" && n.length > 0);
-              } catch { /* 非 JSON 就当没有 */ }
+                  .filter((u) => u && u.enabled !== false)   // 停用账号不列
+                  .map((u) => u.username)
+                  .filter((n) => typeof n === 'string' && n.length > 0 && n !== '__gateway_token__');
+              } catch { postapiUsernames = []; }
             }
-          } catch { postapiOnline = false }
+          } catch { postapiOnline = false; postapiUsernames = []; }
           const globalText = await readFile(join(userPromptDir, GLOBAL_PROMPT_FILE), 'utf8').catch(() => '');
           const users = await listUsers(userPromptDir, postapiUsernames);
           const rows = [];
