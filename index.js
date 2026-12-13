@@ -4,6 +4,9 @@ import { watch } from 'node:fs';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { effectiveAgentsText, registeredWorkspacePath, validatePromptConfig, validateProjectText } from './lib/core.js';
+import { composePrompt, promptsDir, writeGlobalPrompt, writeUserPrompt, listUsers, GLOBAL_PROMPT_FILE } from './lib/user-prompts.js';
+import { getOwner } from './lib/session-owners.js';
+import { installUserPromptSection } from './lib/prompt-section.js';
 
 // 20260923：NS 移至 apply 内（0.1.7 起该 id 既是设置命名空间也是插件行 id）
 // 20261027：可热改字段必须标 volatile —— 宿主 0.2.x 的 dsh-settings write() 只放行
@@ -17,6 +20,8 @@ export const Config = z.object({
   notifyResult: z.boolean().default(true).volatile(), migrated: z.boolean().default(false),
   // 附带小工具:会话压缩按钮(默认开,发送键一侧);side 仅支持 left/right 两个插槽
   compactButton: z.boolean().default(true).volatile(), compactButtonSide: z.string().default('right').volatile(),
+  /** 用户级提示词：_global.md（共享基线）+ <username>.md（个人）两层组装。默认开。 */
+  userPrompts: z.boolean().default(true).volatile(),
 });
 /** 解引用：volatile 字段是 cosmokit 引用对象（{ get() }），普通字段原样返回。 */
 const unref = (value) => (value && typeof value === 'object' && typeof value.get === 'function' ? value.get() : value);
@@ -190,5 +195,118 @@ export function apply(ctx, pluginConfig) {
         return json(res,405,{error:'method-not-allowed'});
       } catch(e) { return json(res,400,{error: e instanceof Error ? e.message : 'bad-request'}); }
     }}), 'desktop-global-prompt: project api');
+
+    // ═══ 用户级提示词注入（20261213）═══════════════════════════════
+    // 每个 agent 有自己的 ctx，在其中注册 systemPrompt.section 即「按会话生效」。
+    // text 传函数 ⇒ 每次模型调用重读磁盘 ⇒ 改提示词立即生效，无需重启或重开会话。
+    //
+    // 归属来源：$DSH_HOME/server-auth/session-owners.json（由 dsh-postapi-bridge 写入）。
+    // 未装 postapi 或 Web UI 直接开的会话查不到归属 ⇒ 只注入共享基线。
+    const dshHome = resolveDshHome();
+    const userPromptDir = promptsDir(dshHome);
+    const promptCache = new Map();   // sessionId -> { at, text }
+    const PROMPT_CACHE_MS = 1500;
+    let latestPromptText = '';
+
+
+    let disposeUserPrompts = null;
+    try {
+      disposeUserPrompts = installUserPromptSection({
+        ctx: sctx,
+        isEnabled: () => scope.get().userPrompts !== false,
+        // 同步查缓存：传 sessionId 按会话取，不传则退回最近值。
+        // 真正的异步磁盘读取在 warmUserPrompts() 里预热。
+        loadPromptText: (sessionId) => {
+          if (typeof sessionId === 'string') {
+            const hit = promptCache.get(sessionId);
+            if (hit) return hit.text;
+            return '';
+          }
+          return latestPromptText;
+        },
+        resolveUsername: () => null,   // 用户名在 renderUserPromptText 内部按会话解析
+      });
+    } catch (e) {
+      ctx.logger?.warn?.('desktop-global-prompt: user prompt install failed: %o', e);
+    }
+
+    // 缓存：同一会话短时间内多次组装只读一次盘（避免每个 token step 都 io）
+    /**
+     * 按 agent 解析并组装提示词。
+     * 注意：section 的 text() 在组装期调用，此时能拿到 agent 上下文；
+     * 为简化实现，这里用「最近一次 renderFor 的结果」，由 scan 循环预热。
+     */
+    const renderUserPromptText = async (agent) => {
+      const sessionId = agent?.session?.id ?? agent?.id ?? null;
+      if (!sessionId) return '';
+      const hit = promptCache.get(sessionId);
+      const now = Date.now();
+      if (hit && now - hit.at < PROMPT_CACHE_MS) return hit.text;
+      let username = null;
+      try { username = await getOwner(dshHome, sessionId); } catch { username = null; }
+      const { text } = await composePrompt(userPromptDir, username);
+      promptCache.set(sessionId, { at: now, text });
+      latestPromptText = text;
+      return text;
+    };
+
+    /**
+     * 预热：遍历现存 agent，把各自提示词算好放进缓存。
+     * section.text() 是同步的，真正的异步读取在这里完成。
+     */
+    const warmUserPrompts = async () => {
+      if (scope.get().userPrompts === false) return;
+      const svc = sctx.get?.('agents');
+      if (!svc || typeof svc.list !== 'function') return;
+      let list = [];
+      try { list = svc.list() } catch { return }
+      for (const agent of list) {
+        try { await renderUserPromptText(agent) } catch { /* 单个失败不影响其它 */ }
+      }
+    };
+
+    sctx.effect(() => {
+      const timer = setInterval(() => { void warmUserPrompts() }, 2000);
+      void warmUserPrompts();
+      return () => {
+        clearInterval(timer);
+        promptCache.clear();
+        if (disposeUserPrompts) { try { disposeUserPrompts() } catch { /* ignore */ } }
+      };
+    }, 'desktop-global-prompt: user prompt warmer');
+
+    // ═══ 用户级提示词 API ═════════════════════════════════════════
+    sctx.effect(() => sctx.webServer.register({ kind:'exact', path:'/api/desktop-user-prompts', handler: async (req,res) => {
+      try {
+        if (req.method === 'GET') {
+          // 探测 postapi 是否在线：它注册了 /admin/server-auth/users
+          let postapiOnline = false;
+          try {
+            const probe = await fetch('http://127.0.0.1:' + (process.env.PORT || 3080) + '/admin/server-auth/users', { method: 'HEAD' });
+            postapiOnline = probe.status !== 404;
+          } catch { postapiOnline = false }
+          const globalText = await readFile(join(userPromptDir, GLOBAL_PROMPT_FILE), 'utf8').catch(() => '');
+          const users = await listUsers(userPromptDir, []);
+          const rows = [];
+          for (const u of users) {
+            const t = await readFile(join(userPromptDir, u + '.md'), 'utf8').catch(() => '');
+            rows.push({ username: u, text: t });
+          }
+          return json(res, 200, { dir: userPromptDir, globalText, users: rows, postapiOnline });
+        }
+        const input = await body(req);
+        if (req.method === 'PUT') {
+          const target = String(input.username ?? '');
+          if (target === '') {
+            await writeGlobalPrompt(userPromptDir, String(input.text ?? ''));
+          } else {
+            const r = await writeUserPrompt(userPromptDir, target, String(input.text ?? ''));
+            if (!r.ok) return json(res, 400, { error: r.error });
+          }
+          return json(res, 200, { ok: true });
+        }
+        return json(res, 405, { error: 'method-not-allowed' });
+      } catch (e) { return json(res, 400, { error: e instanceof Error ? e.message : 'bad-request' }) }
+    }}), 'desktop-global-prompt: user prompt api');
   });
 }
